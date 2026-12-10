@@ -60,7 +60,10 @@ scripts/build.sh --zip
   connected device. Keep it that way: test protocol code against a fake
   `VIATransport`, never against hardware. `FakeVIAFirmware` answers the way
   the A+'s QMK build does, and `DeviceSession` takes any `DeviceConnection`,
-  so session tests run against it too.
+  so session tests run against it too. `AppModel(monitor:makeConnection:)`
+  takes a `HIDDeviceMonitor(devices:)` that lists fake devices and a closure
+  that makes fake connections, so connecting, replugs and Try Again are
+  tested without IOKit (`SessionLifetimeTests`).
 - CI (`.github/workflows/ci.yml`) runs `clean test` on GitHub's `xcode-27`
   image with Xcode 27.2 pinned, the version Plooperator is developed with.
 
@@ -185,9 +188,16 @@ alerts as blank images.
   another OSL button is held takes it over, and the other layer stays on.
 - VIA's own client sends `macroReset` before writing macros. Plooperator
   doesn't: it writes the new buffer, zero-pads up to the previously used
-  length (the whole buffer after a failed write it couldn't read back), and
-  refuses a buffer that would fill the last byte, because playback stops only
-  at a 0 byte.
+  length (the whole buffer after a failed write it couldn't read back), and,
+  as VIA does, lets macros fill the whole buffer. The last macro's 0x00 end
+  byte is then the buffer's last byte, the write-in-progress marker, which
+  only the marker writes touch (`storeMacros` sends the data without it), so
+  clearing the marker writes that end byte. VIA writes an end byte for every
+  macro, but Plooperator stops after the last one that isn't empty, so in a
+  full buffer the empty macros after it start past the end. QMK 0.29 and
+  later read 0 there (`nvm_dynamic_keymap_macro_read_buffer`); QMK 0.20 to
+  0.28 read on past the buffer, so with such firmware a button that plays
+  one of those macros may type whatever follows it.
 - A macro write that fails partway writes the old bytes back. If that fails
   too, the 0xFF write-in-progress marker stays set and the firmware plays no
   macro until the macros are saved again (`macroWriteWasInterrupted`); never
@@ -201,6 +211,20 @@ alerts as blank images.
   registration, so registering after an `await` breaks an Undo taken
   meanwhile. A failed write keeps its undo, because a lost reply looks the
   same as a lost request.
+- A session that has ended (`DeviceSession.hasEnded`: closed, unplugged, or
+  its first read failed) takes its actions off every UndoManager it
+  registered with (`endUndo()`) and registers none afterwards. UndoManager
+  doesn't retain its targets, so an Undo could otherwise reach a freed
+  session. Register undo actions only through `registerUndo`.
+- `AppModel.connect(to:)` creates the new connection, without opening it,
+  before it closes the current session, and the new session's `start()`
+  opens it, so one client at a time talks to a trackball. In practice IOKit
+  can't create a connection only to a device that has gone, which
+  `HIDDeviceMonitor` can still list for a moment. Then the window stays as
+  it is (a working session, a disconnected trackball with its notice, or no
+  trackball) and an alert says why. A trackball that is plugged in but can't
+  be opened, such as one another app holds, fails in `start()` and shows the
+  failure with Try Again.
 - Don't mark state that views show through a computed property
   `@ObservationIgnored` just because an observed property changes at the
   same moment (`isBusy` at the end of a turn). A view that reads only the
@@ -214,13 +238,36 @@ alerts as blank images.
   The editor shows them as Character Code steps and never offers to add one.
   A control character sends nothing; for a byte from 0x80 up the firmware
   reads past the end of its tables and may send a key nobody chose.
-- Macro space counts each macro up to the last one that isn't empty, with
-  the 0x00 that ends it (`MacroCodec.storedSize(ofMacrosSized:)`), on the
-  Macros page and in Settings & Info. A backup keeps `usedMacroBytes`, which
-  leaves the last end byte out because the zeros after it supply it on
-  restore. Don't show one as the other. `DeviceSession.macros` decodes only
-  the macro space, the buffer without its last byte, so a write-in-progress
-  marker left set never shows up as a Character Code step.
+- Macro space is the whole buffer (`DeviceSession.macroSpace`). Macros take
+  each macro up to the last one that isn't empty, with the 0x00 that ends it
+  (`MacroCodec.storedSize(ofMacrosSized:)`), on the Macros page, in Settings
+  & Info and in the save refusal. Raw bytes, as a backup restores them, take
+  everything up to the last byte that isn't 0, with one 0 after it
+  (`storedSize(of:)`), in the restore refusal and in backup validation. A
+  backup keeps `usedMacroBytes`, which leaves the last end byte out because
+  the zeros after it, or clearing the marker, supply it on restore. Don't
+  show one as the other.
+  `DeviceSession.macros` decodes only the buffer without its last byte, so
+  a write-in-progress marker left set never shows up as a Character Code
+  step; a last macro that ends on that byte still decodes whole.
+- A backup records how many macros its firmware had. `Backup.validate(for:)`
+  refuses a backup whose last macro that isn't empty is numbered at or above
+  the trackball's macro count (`Backup.Target.macroCount`), because QMK
+  ignores those numbers, and refuses any macros for firmware without them
+  (`macrosNotSupported`). Only the backup's own macros count as macros
+  there: bytes after the last one, which `usedMacroBytes` keeps, aren't one.
+  The restore still writes those bytes, so the size check counts them.
+  `checkConsistency` rejects a macro count above `UInt8.max` or a buffer
+  size above `UInt16.max`, which VIA can't report, before anything splits
+  the data by the count.
+- A macro draft counts as edited (`MacroDraft.isUnedited`) only where you
+  changed it. A step that loads with an error (a key macros can't press, in
+  macros another app saved) doesn't count while it stays as loaded, but a
+  step you add or change with an error does, even one that stores nothing.
+  Don't test `hasErrors` there: an edited draft stops following the
+  trackball, and `MacroDraftStore`, `QuitReview` and the disconnected notice
+  then treat old macros as unsaved changes. Revert (`canRevert(to:)`) counts
+  the same way.
 - The Test page names only the buttons Plooperator finds that send a click or
   key (`TestPadSources`): what each button sends in the chosen mode and on
   the layers buttons switch to from there (`LayerKeymap.reachableKeycodes`,
@@ -230,6 +277,17 @@ alerts as blank images.
   sends, and nothing after such a byte while the macro holds a modifier key.
   It can't combine a modifier on one button with a key on another, so an
   empty list says no button was found, never that none sends it.
+- While `applicationShouldTerminate` waits for its answer (`.terminateLater`),
+  AppKit runs a nested run loop and reads the reply only when an event
+  arrives. A `terminate(_:)` call made meanwhile quits at once without
+  asking, even while a quit question is up. So `QuitConfirmation` posts an
+  empty event right after replying, and nothing may call `terminate(_:)`
+  while a question can be up. A quit Apple event, as Quit in the Dock sends,
+  was ignored meanwhile in testing.
+- Don't call `terminate(_:)` from a main-actor task while macro drafts may be
+  unsaved: the nested run loop doesn't serve the main queue from inside one
+  of its jobs, so the questions never come and Plooperator hangs. Call it
+  from an event, a timer or a run loop block.
 - macOS 15 removed Control-click › Open for unsigned apps. User-facing
   instructions must point to System Settings › Privacy & Security ›
   Open Anyway, or `xattr -dr com.apple.quarantine`.

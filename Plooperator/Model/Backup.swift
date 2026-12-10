@@ -74,6 +74,8 @@ struct Backup: Codable, Equatable, Sendable {
         var deviceName: String
         var layerCount: Int
         var keysPerLayer: Int
+        /// How many macros the device plays; 0 if it has none.
+        var macroCount: Int
         /// The device's macro buffer size in bytes; 0 if it has no macros.
         var macroBufferSize: Int
     }
@@ -235,8 +237,8 @@ extension Backup {
         return backup
     }
 
-    /// Checks that the backup fits `target`: the same device model, layers, keys and enough
-    /// macro space.
+    /// Checks that the backup fits `target`: the same device model, layers and keys, a macro
+    /// number on the device for every macro that isn't empty, and enough macro space.
     func validate(for target: Target) throws {
         guard device.profile == target.profileID else {
             throw BackupError.differentDevice(backup: device.name, connected: target.deviceName)
@@ -247,12 +249,21 @@ extension Backup {
         guard keysPerLayer == target.keysPerLayer else {
             throw BackupError.differentKeyCount(backup: keysPerLayer, device: target.keysPerLayer)
         }
-        if let bytes = macroBytes, !bytes.isEmpty {
-            let capacity = target.macroBufferSize - 1
-            guard capacity > 0 else { throw BackupError.macrosNotSupported }
-            guard bytes.count <= capacity else {
-                throw BackupError.macrosTooLarge(needed: bytes.count, capacity: capacity)
-            }
+        guard let macros, let bytes = macroBytes, !bytes.isEmpty else { return }
+        guard target.macroBufferSize > 1 else { throw BackupError.macrosNotSupported }
+        // Only the macros the backup's own firmware had count: bytes after its last macro, which
+        // the backup keeps because they are in the buffer, were never played.
+        if let lastMacro = MacroCodec.split(bytes, count: macros.count).lastIndex(where: { !$0.isEmpty }),
+           lastMacro >= target.macroCount {
+            // QMK ignores macro numbers at or above its count (`dynamic_keymap_macro_send`).
+            guard target.macroCount > 0 else { throw BackupError.macrosNotSupported }
+            throw BackupError.tooManyMacros(lastMacro: lastMacro, device: target.macroCount)
+        }
+        // The restore writes all of `bytes`, even any after the last macro, and clearing the
+        // write-in-progress marker writes the end byte after them, which can be the last byte.
+        let size = MacroCodec.storedSize(of: bytes)
+        guard size <= target.macroBufferSize else {
+            throw BackupError.macrosTooLarge(needed: size, capacity: target.macroBufferSize)
         }
     }
 
@@ -286,11 +297,15 @@ extension Backup {
             }
         }
         if let macros {
-            guard macros.count >= 0, macros.bufferSize >= 0 else {
+            // VIA reports the macro count in one byte and the buffer size in two (via.c,
+            // id_dynamic_keymap_macro_get_count and _get_buffer_size). `validate(for:)` splits
+            // the data into `count` macros, so a larger count must not get that far.
+            guard (0...Int(UInt8.max)).contains(macros.count),
+                  (0...Int(UInt16.max)).contains(macros.bufferSize) else {
                 throw BackupError.damaged("its macro sizes are invalid")
             }
-            guard macros.data.count <= max(0, macros.bufferSize - 1) else {
-                throw BackupError.damaged("its macro data is larger than the macro space it was saved from")
+            guard MacroCodec.storedSize(of: [UInt8](macros.data)) <= macros.bufferSize else {
+                throw BackupError.damaged("its macros need more bytes than the macro space it was saved from")
             }
         }
     }
@@ -327,6 +342,9 @@ enum BackupError: LocalizedError, Equatable {
     case differentKeyCount(backup: Int, device: Int)
     case macrosTooLarge(needed: Int, capacity: Int)
     case macrosNotSupported
+    /// A macro the trackball wouldn't play isn't empty: `lastMacro` is the number of the backup's
+    /// last macro that isn't, and the trackball has `device` macros, numbered from 0.
+    case tooManyMacros(lastMacro: Int, device: Int)
     /// A macro save didn't finish, so the macros may be half-written.
     case macrosInterrupted
     /// A write failed and couldn't be read back, so the local copy may be out of date.
@@ -354,6 +372,8 @@ enum BackupError: LocalizedError, Equatable {
             "The backup's macros need \(needed.formatted()) bytes, but the trackball only has room for \(capacity.formatted())."
         case .macrosNotSupported:
             "The backup contains macros, but the trackball's firmware doesn't support macros."
+        case .tooManyMacros(let lastMacro, let device):
+            "The backup's macros go up to Macro \(lastMacro), but the trackball only has \(device == 1 ? "Macro 0" : "Macro 0 to Macro \(device - 1)"). It was probably made with different firmware."
         case .macrosInterrupted:
             "Saving the macros to the trackball didn't finish, so they may be incomplete, and the trackball plays none of them until they're saved again. Check them on the Macros page and save them, then back up."
         case .outOfDate:

@@ -147,17 +147,30 @@ final class DeviceSession: Identifiable {
         } catch {
             phase = .failed(error.localizedDescription)
             connection.close()
+            endUndo()
         }
     }
 
     func close() {
         connection.close()
         if phase != .disconnected { phase = .disconnected }
+        endUndo()
     }
 
     private func handleDisconnect() {
         phase = .disconnected
+        endUndo()
         onDisconnect?()
+    }
+
+    /// Whether the session has ended: it was closed, its trackball went away, or the first read
+    /// failed. An ended session writes nothing and doesn't connect again; `AppModel.connect`
+    /// makes a new one, which reads everything.
+    var hasEnded: Bool {
+        switch phase {
+        case .connecting, .ready: false
+        case .failed, .disconnected: true
+        }
     }
 
     private func load() async throws {
@@ -358,13 +371,19 @@ final class DeviceSession: Identifiable {
 
     // MARK: Macros
 
-    /// The macros as stored on the device (`macroCount` of them), found in `macroSpace`.
-    var macros: [Macro] { MacroCodec.decode(macroSpace, count: macroCount) }
+    /// The macros as stored on the device (`macroCount` of them), found in `bytesBeforeMarker`.
+    var macros: [Macro] { MacroCodec.decode(bytesBeforeMarker, count: macroCount) }
 
-    /// The part of the macro buffer macros can use: all but its last byte, the write-in-progress
-    /// marker. Cleared, the marker can only end the last macro, as the end of the space does too;
-    /// set, it is no character of one.
-    private var macroSpace: [UInt8] { Array(macroBuffer.prefix(max(0, macroBufferSize - 1))) }
+    /// The macro buffer without its last byte, the write-in-progress marker: where macros are
+    /// found. Cleared, the marker can only end the last macro, as the end of these bytes does
+    /// too; set, it is no character of one.
+    private var bytesBeforeMarker: [UInt8] { Array(macroBuffer.prefix(max(0, macroBufferSize - 1))) }
+
+    /// The bytes the macros can take on the trackball, as the Macros page and Settings & Info
+    /// show them next to `macroSpaceUsed`, and as saving checks them: the whole buffer. The
+    /// last macro's end byte can be its last byte, the write-in-progress marker, as VIA's client
+    /// allows: QMK plays the macros while that byte is 0x00 (`dynamic_keymap_macro_send`).
+    var macroSpace: Int { macroBufferSize }
 
     /// Describes keycodes for this device, including macro summaries.
     var describer: KeyDescriber {
@@ -387,7 +406,7 @@ final class DeviceSession: Identifiable {
             return false
         }
         if let refusal = macroBufferRefusal(of: encoded) {
-            lastError = refusal
+            lastError = refusal.localizedDescription
             return false
         }
         func addUndo(restoring previous: [UInt8]) {
@@ -418,7 +437,7 @@ final class DeviceSession: Identifiable {
     /// (`macrosAreUncertain`). It is returned when the write fails too, as a key write's is.
     private func replaceMacroBuffer(with bytes: [UInt8]) async -> (succeeded: Bool, previous: [UInt8]?) {
         if let refusal = macroBufferRefusal(of: bytes) {
-            lastError = refusal
+            lastError = refusal.localizedDescription
             return (false, nil)
         }
         var previous: [UInt8]?
@@ -429,12 +448,15 @@ final class DeviceSession: Identifiable {
         return (succeeded, previous)
     }
 
-    /// Why `bytes` can't go into the macro buffer, if they can't: the last byte is the
-    /// write-in-progress marker, and playback stops only at a zero byte.
-    private func macroBufferRefusal(of bytes: [UInt8]) -> String? {
-        let capacity = macroBufferSize - 1
-        guard capacity > 0 else { return "This firmware doesn't support macros." }
-        guard bytes.count <= capacity else { return SessionError.macrosTooLong(bytes.count, capacity).localizedDescription }
+    /// Why `bytes` can't go into the macro buffer, if they can't: they take more than the macro
+    /// space, counted as the Macros page counts macros (`MacroCodec.storedSize(of:)`), with the
+    /// last macro's end byte, since playback stops only at a zero byte. That end byte can be the
+    /// buffer's last byte, because clearing the write-in-progress marker writes it
+    /// (`storeMacros(_:)`).
+    private func macroBufferRefusal(of bytes: [UInt8]) -> SessionError? {
+        guard macroBufferSize > 1 else { return .macrosNotSupported }
+        let size = MacroCodec.storedSize(of: bytes)
+        guard size <= macroSpace else { return .macrosTooLong(size, macroSpace) }
         return nil
     }
 
@@ -442,21 +464,26 @@ final class DeviceSession: Identifiable {
     /// is set to 0xFF first, which stops macros from running mid-write, and back to 0x00 last.
     /// Bytes that older, longer macros used are zeroed so they can't resurface. Runs only inside
     /// a turn (`perform`).
+    ///
+    /// Only the marker writes touch the last byte. When the last macro's end byte falls on it,
+    /// clearing the marker writes that byte, so a write cut off before then leaves the marker
+    /// set rather than macros without an end.
     private func storeMacros(_ bytes: [UInt8]) async throws {
-        let capacity = macroBufferSize - 1
-        guard capacity > 0, bytes.count <= capacity else {
-            throw SessionError.macrosTooLong(bytes.count, max(0, capacity))
-        }
-        let used = min(Self.usedLength(of: macroBuffer), capacity)
+        if let refusal = macroBufferRefusal(of: bytes) { throw refusal }
+        let marker = macroBufferSize - 1
+        // From the marker on, `bytes` holds only zeros (checked above): the end byte that
+        // clearing the marker writes, and none the buffer has room for.
+        let content = Array(bytes.prefix(marker))
+        let used = min(Self.usedLength(of: macroBuffer), marker)
         let previous = macrosAreUncertain ? nil : Array(macroBuffer.prefix(used))
-        let cleared = macrosMayBeStale ? capacity : used
-        let data = bytes + Array(repeating: 0, count: max(0, cleared - bytes.count))
+        let cleared = macrosMayBeStale ? marker : used
+        let data = content + Array(repeating: 0, count: max(0, cleared - content.count))
         do {
-            try await client.writeMacroBuffer([0xFF], at: capacity)
+            try await client.writeMacroBuffer([0xFF], at: marker)
             try await client.writeMacroBuffer(data)
-            try await client.writeMacroBuffer([0x00], at: capacity)
+            try await client.writeMacroBuffer([0x00], at: marker)
         } catch {
-            await putBackMacros(previous, over: data.count, capacity: capacity)
+            await putBackMacros(previous, over: data.count, marker: marker)
             throw error
         }
         macroBuffer = try await client.readMacroBuffer(size: macroBufferSize)
@@ -471,13 +498,13 @@ final class DeviceSession: Identifiable {
     /// The marker is set again first. The failed write may already have cleared it (the request
     /// arrived but its reply was lost), and a put-back that stops partway must not leave a mix
     /// of old and new bytes for the firmware to play.
-    private func putBackMacros(_ original: [UInt8]?, over length: Int, capacity: Int) async {
+    private func putBackMacros(_ original: [UInt8]?, over length: Int, marker: Int) async {
         guard let original else { return }
         let bytes = original + Array(repeating: 0, count: max(0, length - original.count))
         do {
-            try await client.writeMacroBuffer([0xFF], at: capacity)
+            try await client.writeMacroBuffer([0xFF], at: marker)
             try await client.writeMacroBuffer(bytes)
-            try await client.writeMacroBuffer([0x00], at: capacity)
+            try await client.writeMacroBuffer([0x00], at: marker)
         } catch {
             // The read-back that follows shows what the device holds now.
         }
@@ -519,13 +546,11 @@ final class DeviceSession: Identifiable {
     /// `usedMacroBytes` (what a backup keeps) leaves out, and ignores bytes after the firmware's
     /// last macro, which `usedMacroBytes` keeps.
     ///
-    /// Nil while the macros as last read may not match the trackball (`macrosMayBeStale`). It
-    /// can be one more than the space (`macroBufferSize - 1`): VIA accepts macros as long as the
-    /// whole buffer, so the last macro can end on its last byte, the write-in-progress marker,
-    /// and restoring a backup of such macros does the same.
+    /// Nil while the macros as last read may not match the trackball (`macrosMayBeStale`). It is
+    /// at most `macroSpace`, the whole buffer: the last macro can end on its last byte.
     var macroSpaceUsed: Int? {
         guard !macrosMayBeStale else { return nil }
-        return MacroCodec.storedSize(ofMacrosSized: MacroCodec.split(macroSpace, count: macroCount).map(\.count))
+        return MacroCodec.storedSize(ofMacrosSized: MacroCodec.split(bytesBeforeMarker, count: macroCount).map(\.count))
     }
 
     /// Whether the trackball may hold macros, for Settings & Info's Reset section. While the
@@ -589,6 +614,10 @@ final class DeviceSession: Identifiable {
 
     // MARK: Undo
 
+    /// The undo managers this session's changes were registered with, so that ending the session
+    /// takes the changes off them again (`endUndo()`).
+    @ObservationIgnored private let undoManagers = NSHashTable<UndoManager>.weakObjects()
+
     /// Registers the undo for a change that has just been written to the device: undoing writes
     /// `previous` back with `write`, and redoing writes `current` again.
     ///
@@ -597,10 +626,14 @@ final class DeviceSession: Identifiable {
     /// asynchronous write; registering after the write's `await` would add a new undo action and
     /// clear the redo stack instead. The write takes its place in line in the handler too
     /// (`startInLine`).
+    ///
+    /// Nothing is registered once the session has ended (`hasEnded`), as when a change queued
+    /// behind others was cut off by unplugging: its Undo could only write to a closed connection.
     func registerUndo<Value: Sendable>(with undoManager: UndoManager?, actionName: String,
                                        restoring previous: Value, reapplying current: Value,
                                        write: @escaping @Sendable @MainActor (DeviceSession, Value) async -> Void) {
-        guard let undoManager else { return }
+        guard let undoManager, !hasEnded else { return }
+        undoManagers.add(undoManager)
         undoManager.registerUndo(withTarget: self) { session in
             MainActor.assumeIsolated {
                 session.undoSteps += 1
@@ -610,6 +643,17 @@ final class DeviceSession: Identifiable {
             }
         }
         undoManager.setActionName(actionName)
+    }
+
+    /// Takes this session's changes off the undo and redo stacks of every undo manager they were
+    /// registered with, once the session has ended: their writes could only fail, and an undo
+    /// manager doesn't retain its targets, so an Undo that reached a freed session would crash.
+    /// Actions with other targets, such as a text field's, stay.
+    private func endUndo() {
+        for undoManager in undoManagers.allObjects {
+            undoManager.removeAllActions(withTarget: self)
+        }
+        undoManagers.removeAllObjects()
     }
 
     // MARK: Plumbing
@@ -781,6 +825,8 @@ enum SessionError: LocalizedError {
     case unsupportedProtocol(UInt16)
     case implausible(String)
     case mismatchedBackup
+    case macrosNotSupported
+    /// The bytes the macros need and the macro space, as the Macros page shows them.
     case macrosTooLong(Int, Int)
 
     var errorDescription: String? {
@@ -791,8 +837,10 @@ enum SessionError: LocalizedError {
             "The trackball reported an implausible value (\(what))."
         case .mismatchedBackup:
             "The backup does not match this trackball's number of layers and buttons."
+        case .macrosNotSupported:
+            "This firmware doesn't support macros."
         case .macrosTooLong(let size, let capacity):
-            "The macros need \(size) bytes but the trackball only has room for \(capacity)."
+            "The macros need \(size.formatted()) bytes but the trackball only has room for \(capacity.formatted())."
         }
     }
 }

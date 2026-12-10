@@ -198,6 +198,9 @@ final class MacroDraft {
     /// The trackball's macros as of the last load or save. When the trackball changes (a save,
     /// an undo, a reload), an unedited draft follows it and edits are kept.
     @ObservationIgnored private(set) var base: [Macro]?
+    /// The steps as the last load from the trackball made them. A step still among them is no
+    /// edit, even with an error (`isUnedited`).
+    @ObservationIgnored private var loadedSteps: Set<MacroDraftStep> = []
     // MARK: Following the trackball
 
     /// Keeps up with the trackball. If its macros changed since the last load or save, an
@@ -235,15 +238,26 @@ final class MacroDraft {
         if unedited { revert(to: device) }
     }
 
-    /// Whether the draft stores what the trackball had at the last load or save. A step with an
-    /// error counts as an edit even when it stores nothing (text with only untypeable characters).
+    /// Whether the draft stores what the trackball had at the last load or save, and no step you
+    /// added or changed has an error. Such a step counts as an edit even when it stores nothing
+    /// (text with only untypeable characters). A step loaded with an error, such as a key another
+    /// app stored that macros can't press, doesn't count while it stays as it was loaded.
     var isUnedited: Bool {
         guard let base else { return true }
-        return !hasErrors && Self.storeSame(savedMacros, base)
+        return !hasErrorsInEdits && Self.storeSame(savedMacros, base)
+    }
+
+    /// Whether a step you added or changed has an error. A step's error depends only on its
+    /// content, so a step as it was loaded has the error it was loaded with.
+    private var hasErrorsInEdits: Bool {
+        macros.joined().contains { step in
+            !loadedSteps.contains(step) && Self.status(of: step.content).error != nil
+        }
     }
 
     private func load(_ device: [Macro]) {
         macros = device.map { Self.editorSteps(for: $0.steps, layout: layout) }
+        loadedSteps = Set(macros.joined())
         if let selected = selectedMacro, !macros.indices.contains(selected) {
             selectedMacro = macros.isEmpty ? nil : 0
         }
@@ -285,6 +299,14 @@ final class MacroDraft {
 
     func hasChanges(comparedTo device: [Macro]) -> Bool {
         !Self.storeSame(savedMacros, device)
+    }
+
+    /// Whether Revert would change anything: the draft stores other bytes than `device`, or a
+    /// step you added or changed has an error, which may store nothing (text with only
+    /// untypeable characters). A step loaded with an error comes back as it was, so on its own
+    /// it leaves nothing to revert.
+    func canRevert(to device: [Macro]) -> Bool {
+        hasChanges(comparedTo: device) || hasErrorsInEdits
     }
 
     /// Whether the draft has edits the trackball doesn't hold, for saying what is saved on it
@@ -465,16 +487,14 @@ enum MacroFormat {
         count == 1 ? "1 byte" : "\(count.formatted()) bytes"
     }
 
-    /// Settings & Info's Macro space row: how much of the space macros can use (the buffer
-    /// without its last byte, the write-in-progress marker) they take, as the Macros page
-    /// counts it. `used` is `DeviceSession.macroSpaceUsed`; nil if Plooperator couldn't read
-    /// the macros.
+    /// Settings & Info's Macro space row: how much of the macro space the macros take, counted
+    /// as the Macros page counts them. `used` is `DeviceSession.macroSpaceUsed`, nil if
+    /// Plooperator couldn't read the macros, and `capacity` is `DeviceSession.macroSpace`.
     static func space(used: Int?, capacity: Int) -> String {
         guard let used else {
             return "\(bytes(capacity)). Plooperator couldn't read how many are used. Choose Trackball › Reload from Trackball."
         }
-        // Macros that end on the buffer's last byte fill the whole space and count one byte more.
-        return "\(min(used, capacity).formatted()) of \(bytes(capacity)) used"
+        return "\(used.formatted()) of \(bytes(capacity)) used"
     }
 
     /// Text with line breaks and tabs shown as ↩ and ⇥, for one-line display.

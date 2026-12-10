@@ -41,7 +41,7 @@ struct DeviceSummarySection: View {
                 DeviceInfoRow("Macros", "\(session.macroCount)",
                               info: "How many macros the trackball has room for, empty ones included. They all share the macro space below, and the Macros page shows how many bytes each step takes.")
                 DeviceInfoRow("Macro space", MacroFormat.space(used: session.macroSpaceUsed,
-                                                               capacity: session.macroBufferSize - 1))
+                                                               capacity: session.macroSpace))
             } else {
                 DeviceInfoRow("Macros", "Not supported")
             }

@@ -5,7 +5,7 @@ extension DeviceSession {
     /// What a backup has to match to be restored to this device.
     var backupTarget: Backup.Target {
         Backup.Target(profileID: profile.id, deviceName: profile.name, layerCount: layerCount,
-                      keysPerLayer: profile.keyCount, macroBufferSize: macroBufferSize)
+                      keysPerLayer: profile.keyCount, macroCount: macroCount, macroBufferSize: macroBufferSize)
     }
 
     /// The buttons and macros as last read from the device.

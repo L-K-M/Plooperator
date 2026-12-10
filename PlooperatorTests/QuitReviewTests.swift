@@ -286,7 +286,7 @@ final class QuitReviewTests: XCTestCase {
     // MARK: Saves that don't work
 
     func testMacrosTooLongForTheTrackballCancelTheQuit() async throws {
-        let firmware = try aplusFirmware(macroBufferSize: 3) // Room for 2 bytes before the marker.
+        let firmware = try aplusFirmware(macroBufferSize: 2) // "hi" and its end byte need 3.
         let (session, _, _) = try await startSession(firmware)
         let draft = editedDraft(of: session.macros)
 
