@@ -230,6 +230,17 @@ alerts as blank images.
   sends, and nothing after such a byte while the macro holds a modifier key.
   It can't combine a modifier on one button with a key on another, so an
   empty list says no button was found, never that none sends it.
+- While `applicationShouldTerminate` waits for its answer (`.terminateLater`),
+  AppKit runs a nested run loop and reads the reply only when an event
+  arrives. A `terminate(_:)` call made meanwhile quits at once without
+  asking, even while a quit question is up. So `QuitConfirmation` posts an
+  empty event right after replying, and nothing may call `terminate(_:)`
+  while a question can be up. A quit Apple event, as Quit in the Dock sends,
+  was ignored meanwhile in testing.
+- Don't call `terminate(_:)` from a main-actor task while macro drafts may be
+  unsaved: the nested run loop doesn't serve the main queue from inside one
+  of its jobs, so the questions never come and Plooperator hangs. Call it
+  from an event, a timer or a run loop block.
 - macOS 15 removed Control-click › Open for unsigned apps. User-facing
   instructions must point to System Settings › Privacy & Security ›
   Open Anyway, or `xattr -dr com.apple.quarantine`.
