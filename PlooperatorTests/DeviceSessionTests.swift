@@ -385,14 +385,14 @@ final class DeviceSessionTests: XCTestCase {
         await firmware.storeMacroBytes([UInt8](repeating: UInt8(ascii: "x"), count: Self.lastMacroByte))
         await session.reload()
         draft.sync(with: session.macros)
-        XCTAssertEqual(session.macroSpaceUsed, Self.macroBufferSize) // 3,907: one more than the space
+        XCTAssertEqual(session.macroSpaceUsed, Self.macroBufferSize) // 3,907: the whole buffer
         XCTAssertEqual(session.macroSpaceUsed, draft.usedBytes)
     }
 
     /// A save that didn't finish leaves the buffer's last byte set, and the firmware plays no
-    /// macro until it is cleared (`dynamic_keymap_macro_send`). The macros still take their bytes
-    /// in the macro space, which ends before that byte: the marker is no character of a macro,
-    /// and the count is what it would be with the marker cleared.
+    /// macro until it is cleared (`dynamic_keymap_macro_send`). The macros still take their bytes,
+    /// but the marker is no character of a macro: the count is what it would be with the marker
+    /// cleared.
     @MainActor
     func testMacroSpaceUsedLeavesOutTheWriteInProgressMarker() async throws {
         let (session, firmware, _) = try await startSession { firmware in
@@ -1964,10 +1964,10 @@ final class DeviceSessionTests: XCTestCase {
         XCTAssertTrue(session.changesMayBeMissing)
     }
 
-    /// Undo chosen twice while the trackball is unplugged, before the first Undo's write has
-    /// started: each takes a place in line when it is chosen, and each write finds the trackball
-    /// gone and gives its place up. Nothing stays busy, and the notice no longer says the
-    /// trackball holds what you asked for.
+    /// Undo chosen twice as the trackball is unplugged, before the session has noticed and before
+    /// the first Undo's write has started: each takes a place in line when it is chosen, and each
+    /// write finds the trackball gone and gives its place up. Nothing stays busy, the notice no
+    /// longer says the trackball holds what you asked for, and nothing is left to undo or redo.
     @MainActor
     func testUndoChosenWhileUnpluggedGivesUpItsPlaceAndIsUnconfirmed() async throws {
         let (session, firmware, connection) = try await startSession { await $0.storeMacroBytes(Self.oldMacroBytes) }
@@ -1977,18 +1977,17 @@ final class DeviceSessionTests: XCTestCase {
         await grouped(undoManager) { await session.assign(changed, layer: 7, position: position, undoManager: undoManager) }
         let written = await grouped(undoManager) { await session.writeMacros(Self.newMacros, undoManager: undoManager) }
         XCTAssertTrue(written)
-        connection.unplug()
-        await waitUntil("the session notices") { session.phase == .disconnected }
-        XCTAssertEqual(DisconnectNotice(session: session, draft: nil).message,
-                       "Plug the trackball back in to continue. Your buttons and macros are saved on it, just as Plooperator shows them.")
         let start = await firmware.requests.count
 
+        connection.unplug()
         undoManager.undo()
         undoManager.undo()
 
         XCTAssertTrue(session.isBusy, "an Undo takes its place in line when it is chosen")
-        XCTAssertEqual(session.statusText, "Disconnected")
         XCTAssertEqual(DisconnectNotice(session: session, draft: nil).message, "Plug the trackball back in to continue.")
+        await waitUntil("the session notices") { session.phase == .disconnected }
+        XCTAssertFalse(undoManager.canUndo, "the session's changes are off the undo manager")
+        XCTAssertFalse(undoManager.canRedo)
         await waitUntil("both Undos give up their places") { !session.isBusy }
         XCTAssertEqual(session.statusText, "Disconnected")
         XCTAssertTrue(session.writeWasCutOff)

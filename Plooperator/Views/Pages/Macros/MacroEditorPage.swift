@@ -18,8 +18,9 @@ struct MacroEditorPage: View {
         let canEdit = session.phase == .ready && !session.isBusy
         let assignments = MacroAssignment.find(in: session)
         VStack(spacing: 0) {
-            MacroPageHeader(usedBytes: draft.usedBytes, capacity: max(0, session.macroBufferSize - 1),
+            MacroPageHeader(usedBytes: draft.usedBytes, capacity: session.macroSpace,
                             hasChanges: draft.hasChanges(comparedTo: device), hasErrors: draft.hasErrors,
+                            canRevert: draft.canRevert(to: device),
                             isInterrupted: session.macroWriteWasInterrupted,
                             canUndoSave: !session.macrosAreUncertain,
                             isSaving: isSaving, canEdit: canEdit, layout: draft.layout,
@@ -81,6 +82,8 @@ private struct MacroPageHeader: View {
     let capacity: Int
     let hasChanges: Bool
     let hasErrors: Bool
+    /// Whether Revert would change anything (`MacroDraft.canRevert(to:)`).
+    let canRevert: Bool
     /// A save didn't finish, so the trackball plays no macro until they're saved again.
     let isInterrupted: Bool
     /// Whether Undo can take a save back: it can't while the macros as read aren't a state to
@@ -104,7 +107,7 @@ private struct MacroPageHeader: View {
                 Spacer(minLength: 0)
                 HStack(spacing: 8) {
                     Button("Revert", action: onRevert)
-                        .disabled(!canEdit || !(hasChanges || hasErrors))
+                        .disabled(!canEdit || !canRevert)
                         .help("Discard your changes and show the macros stored on the trackball")
                     Button("Save to Trackball", action: onSave)
                         .buttonStyle(.borderedProminent)

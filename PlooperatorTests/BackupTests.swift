@@ -12,7 +12,7 @@ final class BackupTests: XCTestCase {
 
     private var target: Backup.Target {
         Backup.Target(profileID: profile.id, deviceName: profile.name, layerCount: 8, keysPerLayer: 8,
-                      macroBufferSize: 3907)
+                      macroCount: 16, macroBufferSize: 3907)
     }
 
     private func makeBackup(keymap: [UInt16]? = nil, macroBuffer: [UInt8]? = nil, macroBufferSize: Int = 3907,
@@ -145,7 +145,7 @@ final class BackupTests: XCTestCase {
         var smallBuffer = target
         smallBuffer.macroBufferSize = 10
         let data = try makeBackup().encoded()
-        assertThrows(.macrosTooLarge(needed: 12, capacity: 9)) { try Backup.decode(data, for: smallBuffer) }
+        assertThrows(.macrosTooLarge(needed: 13, capacity: 10)) { try Backup.decode(data, for: smallBuffer) }
         var noMacros = target
         noMacros.macroBufferSize = 0
         assertThrows(.macrosNotSupported) { try Backup.decode(data, for: noMacros) }
@@ -164,6 +164,24 @@ final class BackupTests: XCTestCase {
         let differences = restored.differences(keymap: restored.keymap, macroBuffer: [], macroBufferSize: 0)
         XCTAssertFalse(differences.macros)
         XCTAssertTrue(differences.isEmpty)
+    }
+
+    /// VIA reports the macro count in one byte and the buffer size in two, so a backup with a
+    /// larger count or size is damaged. Rejecting the count also keeps validation from splitting
+    /// the data into that many macros: a count of a billion would allocate a billion empty ones.
+    func testRejectsMacroCountsAndSizesVIACantReport() throws {
+        let backup = try makeBackup()
+        let count = try mutated(backup) { Self.changeMacros(in: &$0) { $0["count"] = 256 } }
+        assertDamaged { try Backup.decode(count) }
+        let size = try mutated(backup) { Self.changeMacros(in: &$0) { $0["bufferSize"] = 65_536 } }
+        assertDamaged { try Backup.decode(size) }
+        let huge = try mutated(backup) { Self.changeMacros(in: &$0) { $0["count"] = 1_000_000_000 } }
+        assertDamaged { try Backup.decode(huge, for: target) }
+        // The largest values VIA can report are fine.
+        let largest = try mutated(backup) {
+            Self.changeMacros(in: &$0) { $0["count"] = 255; $0["bufferSize"] = 65_535 }
+        }
+        XCTAssertNoThrow(try Backup.decode(largest))
     }
 
     func testRejectsDamagedFiles() throws {

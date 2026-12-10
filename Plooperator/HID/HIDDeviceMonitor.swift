@@ -52,6 +52,12 @@ final class HIDDeviceMonitor {
     @ObservationIgnored private var manager: IOHIDManager?
     @ObservationIgnored private var handles: [UInt64: IOHIDDevice] = [:]
 
+    /// `devices` lists what IOKit reports once `start()` has run. Tests list fake devices up
+    /// front instead; no IOKit service backs those, so `copyService(for:)` finds none.
+    init(devices: [HIDDeviceInfo] = []) {
+        self.devices = devices
+    }
+
     func start() {
         guard manager == nil else { return }
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))

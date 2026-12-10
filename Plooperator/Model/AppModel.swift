@@ -7,7 +7,12 @@ import Observation
 @MainActor
 @Observable
 final class AppModel {
-    let monitor = HIDDeviceMonitor()
+    /// Makes a connection to a device without opening it (`DeviceSession.start()` opens it).
+    /// Returns nil if IOKit has no service for the device, and throws if it can't make the
+    /// device; either way, the device has gone.
+    typealias ConnectionMaker = @MainActor (_ deviceID: UInt64) throws -> (any DeviceConnection)?
+
+    let monitor: HIDDeviceMonitor
     private(set) var session: DeviceSession?
     /// Profiles loaded from VIA definition files the user imported.
     private(set) var importedProfiles: [DeviceProfile] = []
@@ -19,6 +24,14 @@ final class AppModel {
 
     @ObservationIgnored private var started = false
     @ObservationIgnored private var identities = DeviceIdentities()
+    /// Nil in the app, which makes raw-HID connections (`connection(to:)`).
+    @ObservationIgnored private let makeConnection: ConnectionMaker?
+
+    /// Tests pass a monitor that lists fake devices, and make fake connections to them.
+    init(monitor: HIDDeviceMonitor = HIDDeviceMonitor(), makeConnection: ConnectionMaker? = nil) {
+        self.monitor = monitor
+        self.makeConnection = makeConnection
+    }
 
     var builtInProfiles: [DeviceProfile] { DeviceProfile.builtIn }
 
@@ -57,25 +70,53 @@ final class AppModel {
     var supportedDevices: [HIDDeviceInfo] { monitor.devices.filter { profile(for: $0) != nil } }
     var unsupportedDevices: [HIDDeviceInfo] { monitor.devices.filter { profile(for: $0) == nil } }
 
-    func connect(to deviceID: UInt64) {
+    /// Connects to a device, closing the session it replaces.
+    ///
+    /// A failed attempt leaves the window truthful. When no connection can be made, IOKit has no
+    /// device for the entry any more: the device has gone, though it can be listed for a moment
+    /// after. The window then stays as it is, and an alert says what failed: a working session
+    /// stays open and selected, and a trackball that went away still shows as disconnected. A
+    /// trackball that is plugged in but can't be opened (another app holds it, say) gets a
+    /// session that shows the failure, with Try Again. So does one that goes away between the
+    /// connection being made and opened.
+    ///
+    /// - Returns: Whether the window now shows the device: false if it isn't listed or
+    ///   supported, or no connection to it can be made.
+    @discardableResult
+    func connect(to deviceID: UInt64) -> Bool {
         guard let info = monitor.devices.first(where: { $0.id == deviceID }),
-              let profile = profile(for: info) else { return }
-        if let session, session.id == deviceID, session.phase != .disconnected { return }
-        session?.close()
-        selectedDeviceID = deviceID
-        guard let service = monitor.copyService(for: deviceID) else { return }
-        defer { IOObjectRelease(service) }
-        let connection: RawHIDConnection
+              let profile = profile(for: info) else { return false }
+        if let session, session.id == deviceID, session.phase != .disconnected { return true }
+        let connection: any DeviceConnection
         do {
-            connection = try RawHIDConnection(service: service)
+            guard let made = try self.connection(to: deviceID) else {
+                throw HIDConnectionError.deviceUnavailable
+            }
+            connection = made
         } catch {
             alert = AppAlert(title: "Couldn't Open “\(profile.name)”", message: error.localizedDescription)
-            return
+            return false
         }
+        // Closed only now, and before the new session's `start()` opens its connection, so that
+        // one client at a time talks to a trackball.
+        session?.close()
+        selectedDeviceID = deviceID
         let session = DeviceSession(info: info, profile: profile, connection: connection)
         session.onDisconnect = { [weak self] in self?.devicesChanged() }
         self.session = session
         Task { await session.start() }
+        return true
+    }
+
+    /// A connection to the device, not opened yet: nil if IOKit has no service for it.
+    ///
+    /// - Throws: If IOKit can't make the device (`RawHIDConnection(service:)`), as happens when
+    ///   it has gone.
+    private func connection(to deviceID: UInt64) throws -> (any DeviceConnection)? {
+        if let makeConnection { return try makeConnection(deviceID) }
+        guard let service = monitor.copyService(for: deviceID) else { return nil }
+        defer { IOObjectRelease(service) }
+        return try RawHIDConnection(service: service)
     }
 
     func reconnect() {
@@ -112,13 +153,12 @@ final class AppModel {
         do {
             let profile = try importDefinition(from: result.get())
             let present = monitor.devices.first { profile.matches(vendorID: $0.vendorID, productID: $0.productID) }
-            if let present, session?.id != present.id {
-                connect(to: present.id)
-            }
+            // `connect(to:)` fails here only if the device has gone, though it is still listed.
+            let shown = present.map { session?.id == $0.id || connect(to: $0.id) } ?? false
             alert = AppAlert(title: "Definition Imported",
-                             message: present == nil
-                                ? "Plooperator will use the layout for “\(profile.name)” when that device is connected."
-                                : "Plooperator now uses this layout for “\(profile.name)”.")
+                             message: shown
+                                ? "Plooperator now uses this layout for “\(profile.name)”."
+                                : "Plooperator will use the layout for “\(profile.name)” when that device is connected.")
         } catch let error as CocoaError where error.code == .userCancelled {
             return
         } catch {

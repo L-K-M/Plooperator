@@ -14,10 +14,11 @@ final class MacroFormatTests: XCTestCase {
         XCTAssertEqual(MacroFormat.space(used: 0, capacity: 1), "0 of 1 byte used")
     }
 
-    /// The last macro can end on the buffer's last byte, the write-in-progress marker, which is
-    /// outside the space: the macros then fill all of it.
+    /// The macro space is the whole buffer: the last macro can end on its last byte, the
+    /// write-in-progress marker, and the macros then fill all of it.
     func testMacrosThatEndOnTheLastByteFillTheSpace() {
-        XCTAssertEqual(MacroFormat.space(used: 3907, capacity: 3906), "\(space) of \(space) bytes used")
+        let buffer = 3907.formatted()
+        XCTAssertEqual(MacroFormat.space(used: 3907, capacity: 3907), "\(buffer) of \(buffer) bytes used")
     }
 
     func testUnknownUseSaysHowToReadTheMacrosAgain() {

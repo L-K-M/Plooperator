@@ -281,6 +281,14 @@ enum MacroCodec {
         return sizes[...last].reduce(0, +) + last + 1
     }
 
+    /// The bytes that `bytes`, stored from the start of the buffer, take there, counted as
+    /// `storedSize(ofMacrosSized:)` counts macros: up to the last byte that isn't 0x00, and the
+    /// 0x00 after it that ends the last macro. Zeros after that take nothing.
+    static func storedSize(of bytes: [UInt8]) -> Int {
+        guard let last = bytes.lastIndex(where: { $0 != 0 }) else { return 0 }
+        return last + 2
+    }
+
     private static func check(_ key: UInt8) throws {
         guard isMacroKey(key) else { throw MacroCodecError.unsupportedKey(key) }
     }
