@@ -35,6 +35,24 @@ final class BackupTests: XCTestCase {
         XCTAssertEqual(decoded.created, date)
     }
 
+    func testEveryLayerPreservesItsOwnRawKeycodes() throws {
+        // Give every position a distinct value, including transparent and unknown keycodes.
+        var keymap = (0..<64).map { UInt16($0) * 0x0400 }
+        keymap[1] = 0x0001
+        keymap[63] = 0xFFFF
+        let backup = try makeBackup(keymap: keymap)
+        let decoded = try Backup.decode(backup.encoded(), for: target)
+
+        XCTAssertEqual(decoded.keymap, keymap)
+        XCTAssertEqual(decoded.layers.count, 8)
+        for (index, layer) in decoded.layers.enumerated() {
+            let start = index * 8
+            XCTAssertEqual(layer.keycodes, Array(keymap[start..<(start + 8)]), "layer \(index)")
+        }
+        let buffer = macroBytes + Array(repeating: 0, count: 3907 - macroBytes.count)
+        XCTAssertTrue(decoded.differences(keymap: keymap, macroBuffer: buffer, macroBufferSize: 3907).isEmpty)
+    }
+
     func testRoundTripDropsFractionsOfSeconds() throws {
         let backup = try makeBackup(date: date.addingTimeInterval(0.75))
         XCTAssertEqual(backup.created, date)
