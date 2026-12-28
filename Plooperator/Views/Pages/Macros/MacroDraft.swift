@@ -207,7 +207,10 @@ final class MacroDraft {
     /// unedited draft shows the new ones, while edits are kept and compared with them.
     func sync(with device: [Macro]) {
         if let base, macros.count == device.count, Self.storeSame(base, device) { return }
-        let unedited = isUnedited || macros.count != device.count
+        let unedited = isUnedited
+        // A firmware change can add or remove slots. Keep an edited draft
+        // and its original baseline until Revert or a compatible reconnect.
+        guard unedited || macros.count == device.count else { return }
         base = device
         if unedited { load(device) }
     }
@@ -297,6 +300,11 @@ final class MacroDraft {
     /// The macros to save, or nil while a step has an error.
     var savableMacros: [Macro]? { hasErrors ? nil : savedMacros }
 
+    /// Check again at save time in case the firmware changed while a sheet was open.
+    func macrosToSave(on device: [Macro]) -> [Macro]? {
+        macros.count == device.count ? savableMacros : nil
+    }
+
     func hasChanges(comparedTo device: [Macro]) -> Bool {
         !Self.storeSame(savedMacros, device)
     }
@@ -306,7 +314,7 @@ final class MacroDraft {
     /// untypeable characters). A step loaded with an error comes back as it was, so on its own
     /// it leaves nothing to revert.
     func canRevert(to device: [Macro]) -> Bool {
-        hasChanges(comparedTo: device) || hasErrorsInEdits
+        macros.count != device.count || hasChanges(comparedTo: device) || hasErrorsInEdits
     }
 
     /// Whether the draft has edits the trackball doesn't hold, for saying what is saved on it

@@ -103,9 +103,31 @@ final class QuitReviewTests: XCTestCase {
         assertOffersOnlyDiscardOrCancel(prompt)
     }
 
+    func testOpeningMacrosAfterAFirmwareChangeKeepsTheDraftUntilReverted() async throws {
+        let (session, _, _) = try await startSession(try aplusFirmware(macroCount: 8))
+        let draft = editedDraft(of: noMacros)
+        let steps = draft.macros
+
+        draft.sync(with: session.macros)
+        draft.sync(with: session.macros)
+        XCTAssertEqual(draft.macros, steps)
+        XCTAssertEqual(makeReview([connected: draft], session: session).items.map(\.saving),
+                       [.otherMacroCount(draft: 16, trackball: 8)])
+        XCTAssertTrue(draft.canRevert(to: session.macros))
+
+        XCTAssertNil(draft.macrosToSave(on: session.macros))
+        draft.sync(with: noMacros)
+        XCTAssertEqual(draft.macros, steps)
+        XCTAssertNotNil(draft.macrosToSave(on: noMacros))
+        draft.revert(to: session.macros)
+        XCTAssertEqual(draft.macros.count, 8)
+        XCTAssertTrue(draft.isUnedited)
+        draft.sync(with: noMacros)
+        XCTAssertEqual(draft.macros.count, 16)
+    }
+
     /// The trackball was flashed with firmware for 8 macros while Plooperator kept a draft of 16:
-    /// the review keeps the edits (`MacroDraft.sync` would load the trackball's macros over
-    /// them) and doesn't offer to save them.
+    /// the review keeps the edits and doesn't offer to save them.
     func testAnEditedDraftForAnotherMacroCountIsKeptAndCantBeSaved() async throws {
         let firmware = try aplusFirmware(macroCount: 8)
         let (session, _, _) = try await startSession(firmware)
@@ -118,7 +140,7 @@ final class QuitReviewTests: XCTestCase {
         XCTAssertTrue(draft.hasChanges(comparedTo: noMacros))
         let prompt = QuitReview.Prompt(.unsaved(review.items[0]))
         XCTAssertEqual(prompt.message, "Your macro changes for “Ploopy A+ Trackball” can't be saved because the trackball's firmware now has 8 macros instead of 16.")
-        XCTAssertEqual(prompt.information, "To keep them, click Cancel, and flash firmware with 16 macros before you open the Macros page.")
+        XCTAssertEqual(prompt.information, "To keep them, click Cancel, then use firmware with 16 macros to save your changes.")
         assertOffersOnlyDiscardOrCancel(prompt)
     }
 

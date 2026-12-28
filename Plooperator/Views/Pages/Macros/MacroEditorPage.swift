@@ -19,6 +19,7 @@ struct MacroEditorPage: View {
         let assignments = MacroAssignment.find(in: session)
         VStack(spacing: 0) {
             MacroPageHeader(usedBytes: draft.usedBytes, capacity: session.macroSpace,
+                            draftCount: draft.macros.count, deviceCount: device.count,
                             hasChanges: draft.hasChanges(comparedTo: device), hasErrors: draft.hasErrors,
                             canRevert: draft.canRevert(to: device),
                             isInterrupted: session.macroWriteWasInterrupted,
@@ -63,7 +64,7 @@ struct MacroEditorPage: View {
     }
 
     private func save() {
-        guard let macros = draft.savableMacros else { return }
+        guard let macros = draft.macrosToSave(on: session.macros) else { return }
         isSaving = true
         Task {
             if await session.writeMacros(macros, undoManager: undoManager, actionName: "Edit Macros") {
@@ -80,6 +81,8 @@ struct MacroEditorPage: View {
 private struct MacroPageHeader: View {
     let usedBytes: Int
     let capacity: Int
+    let draftCount: Int
+    let deviceCount: Int
     let hasChanges: Bool
     let hasErrors: Bool
     /// Whether Revert would change anything (`MacroDraft.canRevert(to:)`).
@@ -125,7 +128,7 @@ private struct MacroPageHeader: View {
                 Spacer(minLength: 0)
                 status
             }
-            interruptedNotice
+            if draftCount == deviceCount { interruptedNotice }
             layoutNotice
         }
         .padding(.horizontal, 24)
@@ -135,9 +138,12 @@ private struct MacroPageHeader: View {
 
     private var isTooLong: Bool { usedBytes > capacity }
     /// Saving unchanged macros is allowed after an interrupted save: it lets the firmware play them again.
-    private var canSave: Bool { canEdit && (hasChanges || isInterrupted) && !hasErrors && !isTooLong }
+    private var canSave: Bool {
+        canEdit && draftCount == deviceCount && (hasChanges || isInterrupted) && !hasErrors && !isTooLong
+    }
 
     private var saveHelp: String {
+        if draftCount != deviceCount { return "Use firmware with \(draftCount) macro slots to save this draft" }
         if hasErrors { return "Fix the steps marked with errors first" }
         if isTooLong { return "The macros need more space than the trackball has" }
         if isInterrupted { return "Store the macros on the trackball, so it plays them again" }
@@ -156,6 +162,12 @@ private struct MacroPageHeader: View {
                 Text("Saving…")
             }
             .foregroundStyle(.secondary)
+        } else if draftCount != deviceCount {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                statusLabel("Draft for \(draftCount) slots, trackball has \(deviceCount)",
+                            symbol: "exclamationmark.triangle.fill", color: .orange)
+                InfoTip("Your changes are still here. Use firmware with \(draftCount) macro slots to save them, or choose Revert to load the trackball’s current macros.")
+            }
         } else if hasErrors {
             statusLabel("Some steps have errors", symbol: "exclamationmark.octagon.fill", color: .red)
         } else if isTooLong {

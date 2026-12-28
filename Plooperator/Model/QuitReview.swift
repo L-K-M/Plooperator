@@ -78,9 +78,8 @@ struct QuitReview {
     /// (an undo, a restore), and edits are compared with what the trackball holds now. Other
     /// drafts are compared with what their trackball held when Plooperator last read or saved it.
     ///
-    /// A draft for another number of macros than the connected trackball has doesn't catch up:
-    /// `MacroDraft.sync(with:)` would load the trackball's macros over its edits, as the Macros
-    /// page does when it appears. Plooperator asks about such a draft if it has edits.
+    /// A draft for a different macro count cannot be saved on this firmware.
+    /// Ask about it only if it has edits.
     ///
     /// - Parameters:
     ///   - drafts: Drafts by trackball identity (`MacroDraftStore.drafts`).
@@ -180,7 +179,7 @@ extension QuitReview.Item {
     /// Writes the draft to the trackball. Returns why that didn't work, or nil once the
     /// trackball holds the draft.
     fileprivate func save() async -> String? {
-        guard let session, let macros = draft.savableMacros else {
+        guard let session, let macros = draft.macrosToSave(on: session.macros) else {
             // Not reached: Save is only offered when both are there.
             return "The macros can't be saved right now."
         }
@@ -243,8 +242,7 @@ extension QuitReview.Prompt {
                 reason = trackball == 0
                     ? "the trackball's firmware has no macros now"
                     : "the trackball's firmware now has \(Self.macros(trackball)) instead of \(draft)"
-                // The Macros page loads the trackball's macros over a draft that doesn't fit.
-                remedy = "and flash firmware with \(Self.macros(draft)) before you open the Macros page"
+                remedy = "then use firmware with \(Self.macros(draft)) to save your changes"
             }
             self.init(message: "Your macro changes for “\(item.name)” can't be saved because \(reason).",
                       information: "To keep them, click Cancel, \(remedy).",
